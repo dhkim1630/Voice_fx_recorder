@@ -263,7 +263,7 @@ class AudioEngine:
         self.mr_playing = False
         self.mr_ended = False
         self.mr_vol = 0.8
-        self.sync_samples = 0     # 녹음 시 MR 을 늦춰 목소리와 맞추는 양
+        self.sync_samples = 0     # 녹음·송출 시 MR 을 늦춰 목소리와 맞추는 양
         # 가상 마이크 (디스코드/게임으로 보내기)
         self.vmic = None          # Fifo
         self.vmic_stream = None
@@ -304,14 +304,18 @@ class AudioEngine:
         self.in_peak = max(self.in_peak, float(np.abs(raw).max()))
         self.out_peak = max(self.out_peak, float(np.abs(y).max()))
 
+        # 헤드폰으로 들은 반주에 맞춰 부른 목소리는 (입력+출력 지연) 만큼 늦게 들어오므로
+        # 녹음·송출에는 그만큼 이전 위치의 MR 을 섞는다. 켜져 있는 효과가 만드는 지연도 자동으로 더함.
+        mr_sync = None
+        if playing:
+            fx_lat = sum(fx.latency() for fx in self.effects if fx.enabled)
+            mr_sync = self._slice(data, pos - self.sync_samples - fx_lat, frames) * self.mr_vol
+
         w = self.writers
         if w and not self.paused:
             mix = np.repeat(y[:, None], 2, axis=1)
-            if playing:
-                # 헤드폰으로 들은 반주에 맞춰 부른 목소리는 (입력+출력 지연) 만큼 늦게 들어오므로
-                # 녹음에는 그만큼 이전 위치의 MR 을 섞는다. 켜져 있는 효과가 만드는 지연도 자동으로 더함.
-                fx_lat = sum(fx.latency() for fx in self.effects if fx.enabled)
-                mix += self._slice(data, pos - self.sync_samples - fx_lat, frames) * self.mr_vol
+            if mr_sync is not None:
+                mix += mr_sync
             w[0].push(np.clip(mix, -1, 1))
             if w[1] is not None:
                 w[1].push(y.copy())
@@ -321,8 +325,8 @@ class AudioEngine:
         vm = self.vmic
         if vm is not None:
             s = y
-            if self.vmic_with_mr and mr_out is not None:
-                s = np.clip(y + mr_out.mean(axis=1), -1, 1)
+            if self.vmic_with_mr and mr_sync is not None:
+                s = np.clip(y + mr_sync.mean(axis=1), -1, 1)
             vm.push(s)
         return y, mr_out
 
