@@ -93,10 +93,10 @@ class Effect:
     def latency(self):
         """이 효과가 만드는 지연(샘플). 녹음할 때 MR 과 목소리를 맞추는 데 사용."""
         ps = getattr(self, "ps", None)
-        if ps is not None:
+        if isinstance(ps, _Psola):          # 노이즈 제거는 ps 를 스펙트럼 배열 이름으로 씀
             return ps.L
         st = getattr(self, "stft", None)
-        if st is not None:
+        if isinstance(st, _Stft):
             return st.N
         return getattr(self, "LA", 0)
 

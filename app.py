@@ -308,7 +308,13 @@ class AudioEngine:
         # 녹음·송출에는 그만큼 이전 위치의 MR 을 섞는다. 켜져 있는 효과가 만드는 지연도 자동으로 더함.
         mr_sync = None
         if playing:
-            fx_lat = sum(fx.latency() for fx in self.effects if fx.enabled)
+            fx_lat = 0
+            for fx in self.effects:
+                if fx.enabled:
+                    try:
+                        fx_lat += int(fx.latency())
+                    except Exception:  # 지연 계산 실패가 소리 전체를 끊지 않도록
+                        pass
             mr_sync = self._slice(data, pos - self.sync_samples - fx_lat, frames) * self.mr_vol
 
         w = self.writers
