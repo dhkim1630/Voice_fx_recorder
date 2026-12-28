@@ -8,12 +8,14 @@
 실행:  python app.py
 """
 import datetime
+import gc
 import json
 import os
 import queue
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 import wave
 from pathlib import Path
@@ -195,24 +197,45 @@ class WavWriter:
 # 가상 마이크 출력용 버퍼 (서로 다른 장치 사이에 오디오를 넘겨줌)
 # ----------------------------------------------------------------------------
 class Fifo:
+    """마이크 쪽 장치와 가상 케이블은 시계가 조금씩 달라, 그대로 넘기면 버퍼가 언젠가 넘치거나 빈다.
+    그래서 꺼내는 속도를 최대 0.3% 범위에서 미세하게 조절해 쌓인 양을 일정하게 유지한다."""
+    FADE = 128
+
     def __init__(self, cap, prime):
         self.buf = np.zeros(cap, np.float32)
         self.cap, self.prime = cap, prime
+        self.high = cap * 3 // 4   # 이보다 쌓이면 한 번에 줄임
         self.r = 0
         self.n = 0
+        self.frac = 0.0
+        self.level = float(prime)
+        self.last = 0.0
         self.primed = False
+        self.fade_in = True
+        self.gaps = 0              # 모자라서 끊긴 횟수
+        self.skips = 0             # 넘쳐서 건너뛴 횟수
         self.lock = threading.Lock()
 
     def push(self, x):
         with self.lock:
             k = len(x)
-            if self.n + k > self.cap:  # 너무 쌓이면(장치 간 속도 차이) 오래된 것 버림 → 지연 일정 유지
+            if self.n + k > self.cap:  # 꺼내 가는 쪽이 멈춘 경우: 오래된 것 버림
                 drop = self.n + k - self.cap
                 self.r = (self.r + drop) % self.cap
                 self.n -= drop
+                if self.primed:
+                    self.skips += 1
+                    self.fade_in = True
             w = (self.r + self.n) % self.cap
             self.buf[(w + np.arange(k)) % self.cap] = x
             self.n += k
+
+    def _read(self, t):
+        """읽기 위치에서 t(실수 샘플)만큼 떨어진 곳의 값 (4점 3차 보간)."""
+        i = t.astype(np.int64)
+        f = (t - i).astype(np.float32)
+        a, b, c, d = (self.buf[(self.r + i + j) % self.cap] for j in range(4))
+        return b + 0.5 * f * (c - a + f * (2 * a - 5 * b + 4 * c - d + f * (3 * (b - c) + d - a)))
 
     def pull(self, k):
         out = np.zeros(k, np.float32)
@@ -221,13 +244,83 @@ class Fifo:
                 if self.n < self.prime:
                     return out
                 self.primed = True
-            m = min(k, self.n)
-            out[:m] = self.buf[(self.r + np.arange(m)) % self.cap]
-            self.r = (self.r + m) % self.cap
-            self.n -= m
-            if m < k:  # 데이터가 모자라면 다시 조금 모았다가 내보냄
+                self.fade_in = True
+                self.level = float(self.n)
+            F = min(self.FADE, k)
+            self.level += 0.02 * (self.n - self.level)
+            step = 1.0 + min(0.003, max(-0.003, (self.level - self.prime) * 1e-6))
+            t = self.frac + np.arange(k) * step
+
+            old = None
+            if self.n > self.high:  # 너무 쌓임 → 원래 양으로 줄이되 겹쳐서 이음
+                old = self._read(t[:F])
+                skip = self.n - self.prime
+                self.r = (self.r + skip) % self.cap
+                self.n -= skip
+                self.level = float(self.n)
+                self.skips += 1
+
+            m = int(np.count_nonzero(t + 4 <= self.n))
+            if m:
+                out[:m] = self._read(t[:m])
+            if old is not None:
+                w = np.linspace(0, 1, F, dtype=np.float32)
+                out[:F] = old * (1 - w) + out[:F] * w
+            elif self.fade_in and m:
+                q = min(F, m)
+                out[:q] *= np.linspace(0, 1, q, dtype=np.float32)
+            self.fade_in = False
+            if m < k:  # 모자람 → 뚝 끊지 않고 줄이면서 멈춘 뒤, 다시 모아서 내보냄
+                if m:
+                    q = min(F, m)
+                    out[m - q:m] *= np.linspace(1, 0, q, dtype=np.float32)
+                else:
+                    out[:F] = self.last * np.linspace(1, 0, F, dtype=np.float32)
+                self.gaps += 1
                 self.primed = False
+                self.r = (self.r + self.n) % self.cap
+                self.n = 0
+                self.frac = 0.0
+                self.last = 0.0
+                return out
+            end = self.frac + k * step
+            adv = int(end)
+            self.frac = end - adv
+            self.r = (self.r + adv) % self.cap
+            self.n -= adv
+            self.last = float(out[-1])
         return out
+
+
+# ----------------------------------------------------------------------------
+# 목소리 + MR 을 합칠 때 최대 음량을 넘어 찌그러지지 않게 눌러 주는 리미터 (추가 지연 없음)
+# ----------------------------------------------------------------------------
+class MixLimiter:
+    SUB = 64
+
+    def __init__(self, ceiling=0.98):
+        self.ceiling = ceiling
+        self.g = 1.0
+
+    def process(self, x, sr):
+        """x: (N,) 또는 (N, ch). 새 배열을 돌려준다."""
+        n = len(x)
+        mag = np.abs(x) if x.ndim == 1 else np.abs(x).max(axis=1)
+        if self.g >= 1.0 and float(mag.max()) <= self.ceiling:
+            return x
+        edges = np.arange(0, n, self.SUB)
+        need = np.minimum(1.0, self.ceiling / np.maximum(np.maximum.reduceat(mag, edges), 1e-9))
+        up = self.SUB / (sr * 0.25)    # 약 0.25초에 걸쳐 원래 음량으로 복귀
+        pts = [self.g]
+        for i in range(len(need)):
+            tgt = need[i] if i + 1 == len(need) else min(need[i], need[i + 1])
+            pts.append(float(min(tgt, pts[-1] + up)))
+        pts[0] = min(pts[0], 1.0)
+        self.g = pts[-1]
+        gain = np.interp(np.arange(1, n + 1), np.append(edges, n), pts).astype(np.float32)
+        y = x * (gain if x.ndim == 1 else gain[:, None])
+        # 블록 첫머리에서 갑자기 커진 소리만 남음 → 마지막 안전장치
+        return np.clip(y, -1.0, 1.0)
 
 
 def _wasapi_extra(dev):
@@ -268,6 +361,32 @@ class AudioEngine:
         self.vmic = None          # Fifo
         self.vmic_stream = None
         self.vmic_with_mr = False
+        # 합칠 때 쓰는 리미터 (헤드폰 / 녹음 / 송출)
+        self.lim_out, self.lim_rec, self.lim_vm = MixLimiter(), MixLimiter(), MixLimiter()
+        # 끊김 진단용 횟수
+        self.slow = 0             # 처리가 제시간에 끝나지 못함
+        self.dev_glitch = 0       # 장치가 끊김을 알려옴 (마이크·헤드폰)
+        self.vm_glitch = 0        # 장치가 끊김을 알려옴 (가상 케이블)
+        self.count_from = 0.0     # 시작 직후의 불안정 구간은 세지 않음
+
+    def reset_glitches(self):
+        self.slow = self.dev_glitch = self.vm_glitch = 0
+        vm = self.vmic
+        if vm is not None:
+            vm.gaps = vm.skips = 0
+        self.count_from = time.perf_counter() + 1.0
+
+    def _note(self, t0, frames, status):
+        t1 = time.perf_counter()
+        if t0 < self.count_from:
+            vm = self.vmic
+            if vm is not None:
+                vm.gaps = vm.skips = 0
+            return
+        if status:
+            self.dev_glitch += 1
+        if t1 - t0 > frames / self.sr:
+            self.slow += 1
 
     @property
     def running(self):
@@ -322,7 +441,7 @@ class AudioEngine:
             mix = np.repeat(y[:, None], 2, axis=1)
             if mr_sync is not None:
                 mix += mr_sync
-            w[0].push(np.clip(mix, -1, 1))
+            w[0].push(self.lim_rec.process(mix, self.sr))
             if w[1] is not None:
                 w[1].push(y.copy())
             if w[2] is not None:
@@ -332,11 +451,12 @@ class AudioEngine:
         if vm is not None:
             s = y
             if self.vmic_with_mr and mr_sync is not None:
-                s = np.clip(y + mr_sync.mean(axis=1), -1, 1)
+                s = self.lim_vm.process(y + mr_sync.mean(axis=1), self.sr)
             vm.push(s)
         return y, mr_out
 
     def _cb_duplex(self, indata, outdata, frames, time_info, status):
+        t0 = time.perf_counter()
         try:
             y, mr_out = self._process(indata, frames)
             ch = outdata.shape[1]
@@ -345,16 +465,19 @@ class AudioEngine:
                 out += y[:, None]
             if mr_out is not None:
                 out += mr_out if ch == 2 else mr_out.mean(axis=1, keepdims=True)
-            outdata[:] = np.clip(out, -1, 1)
+            outdata[:] = self.lim_out.process(out, self.sr)
         except Exception as e:  # 콜백에서 예외가 나면 스트림이 멈추므로 방어
             outdata.fill(0)
             print("audio error:", e, file=sys.stderr)
+        self._note(t0, frames, status)
 
     def _cb_input(self, indata, frames, time_info, status):
+        t0 = time.perf_counter()
         try:
             self._process(indata, frames)
         except Exception as e:
             print("audio error:", e, file=sys.stderr)
+        self._note(t0, frames, status)
 
     # -- 시작/정지 ---------------------------------------------------------
     def start(self, in_dev, out_dev):
@@ -389,6 +512,7 @@ class AudioEngine:
                 channels=(1, out_ch), dtype="float32", latency="low",
                 callback=self._cb_duplex,
                 extra_settings=(extra, extra) if extra else None)
+        self.reset_glitches()
         try:
             self.stream.start()
         except Exception:
@@ -406,18 +530,24 @@ class AudioEngine:
 
     def start_vmic(self, dev):
         self.stop_vmic()
-        fifo = Fifo(BLOCKSIZE * 6, BLOCKSIZE * 2)  # 최대 지연 약 64ms
-        ch = max(1, min(2, sd.query_devices(dev)["max_output_channels"]))
+        fifo = Fifo(BLOCKSIZE * 16, BLOCKSIZE * 4)  # 평소 약 40ms 를 쌓아 두고 보냄
+        info = sd.query_devices(dev)
+        ch = max(1, min(2, info["max_output_channels"]))
+        # 가상 케이블 쪽은 귀로 듣는 소리가 아니므로 지연보다 안정성을 우선
+        lat = max(0.03, float(info.get("default_low_output_latency", 0.0)))
 
         def cb(outdata, frames, time_info, status):
             outdata[:] = fifo.pull(frames)[:, None]
+            if status and time.perf_counter() > self.count_from:
+                self.vm_glitch += 1
 
         st = sd.OutputStream(device=dev, samplerate=self.sr, blocksize=BLOCKSIZE, channels=ch,
-                             dtype="float32", latency="low", callback=cb,
+                             dtype="float32", latency=lat, callback=cb,
                              extra_settings=_wasapi_extra(dev))
         st.start()
         self.vmic_stream = st
         self.vmic = fifo
+        self.reset_glitches()
 
     def stop_vmic(self):
         self.vmic = None
@@ -491,6 +621,7 @@ class App:
         self.app_settings = load_app_settings()
         Tooltip.enabled = bool(self.app_settings.get("help", True))
         self.help_var = tk.BooleanVar(value=Tooltip.enabled)
+        self._texts = {}
         self.disp_in = 0.0
         self.disp_out = 0.0
 
@@ -509,7 +640,7 @@ class App:
         self.video_serial = -1
 
         root.title("보이스 이펙트 녹음기")
-        root.minsize(1000, 560)
+        root.minsize(1080, 560)
         sh = root.winfo_screenheight()
         root.geometry(f"1240x{min(900, sh - 90)}+20+10")
         root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -561,7 +692,7 @@ class App:
         tk.Checkbutton(f, text="효과 목소리 내보내기", variable=self.vmic_var,
                        font=("맑은 고딕", 10, "bold"), command=self.toggle_vmic).pack(side="left", padx=4, pady=4)
         ttk.Label(f, text="보낼 장치").pack(side="left", padx=(8, 2))
-        self.vmic_cb = ttk.Combobox(f, state="readonly", width=34)
+        self.vmic_cb = ttk.Combobox(f, state="readonly", width=22)
         self.vmic_cb.pack(side="left")
         self.vmic_mr_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(f, text="MR도 같이 보내기", variable=self.vmic_mr_var,
@@ -570,6 +701,9 @@ class App:
         self.vmic_status = ttk.Label(f, text="", foreground="#555")
         self.vmic_status.pack(side="left", padx=4)
         ttk.Button(f, text="설정 방법", command=self.vmic_help).pack(side="right", padx=4)
+        self.glitch_lbl = ttk.Label(f, text="", foreground="#555")
+        self.glitch_lbl.pack(side="right", padx=4)
+        self.glitch_lbl.bind("<Button-1>", lambda e: self.engine.reset_glitches())
 
     def vmic_help(self):
         if messagebox.askyesno(
@@ -860,6 +994,10 @@ class App:
             ("start_btn", "마이크와 헤드폰을 연결해 효과 처리를 시작합니다.\n녹음·가상 마이크 전에 먼저 눌러야 합니다."),
             ("vmic_cb", "효과 목소리를 보낼 가상 장치. 보통 'CABLE Input (VB-Audio Virtual Cable)'.\n"
                         "디스코드·게임에서는 마이크를 'CABLE Output' 으로 고르세요."),
+            ("glitch_lbl", "소리가 끊긴 횟수입니다. 클릭하면 0 으로 돌아갑니다.\n"
+                           "송출: 가상 마이크로 보내는 소리가 모자라거나 넘침\n"
+                           "장치: 마이크·헤드폰 장치에서 끊김 (드라이버를 바꿔 보세요)\n"
+                           "처리: 효과 계산이 제시간에 못 끝남 (효과를 줄이거나 다른 프로그램을 닫아 보세요)"),
             ("help_chk", "체크하면 버튼·슬라이더에 마우스를 올렸을 때 설명이 나옵니다."),
             ("all_off_btn", "켜져 있는 모든 효과를 끕니다. (슬라이더 값은 그대로)"),
             ("sing_btn", "MR 을 처음부터 재생하면서 동시에 녹음을 시작합니다."),
@@ -1570,6 +1708,24 @@ class App:
             x = w * (mark + 60) / 60
             canvas.create_line(x, 0, x, h, fill="#666")
 
+    def _set_text(self, w, text, **kw):
+        """바뀐 경우에만 글자를 다시 그림 (오디오 처리를 방해하지 않도록)."""
+        new = (text, tuple(kw.items()))
+        if self._texts.get(w) != new:
+            self._texts[w] = new
+            w.config(text=text, **kw)
+
+    def _show_glitches(self):
+        e = self.engine
+        vm = e.vmic
+        cut = e.vm_glitch + (vm.gaps + vm.skips if vm is not None else 0)
+        if not e.running:
+            text = ""
+        else:
+            text = f"끊김: 송출 {cut} 장치 {e.dev_glitch} 처리 {e.slow}"
+        self._set_text(self.glitch_lbl, text,
+                       foreground="#c00" if cut + e.dev_glitch + e.slow else "#555")
+
     def tick(self):
         e = self.engine
         try:
@@ -1584,13 +1740,15 @@ class App:
         self._draw_meter(self.in_meter, self.disp_in)
         self._draw_meter(self.out_meter, self.disp_out)
 
+        self._show_glitches()
+
         # MR 상태 표시
         if e.mr is not None:
             pos, dur = e.mr_pos / e.sr, len(e.mr) / e.sr
-            self.mr_time.config(text=f"{fmt_time(pos)} / {fmt_time(dur)}")
+            self._set_text(self.mr_time, f"{fmt_time(pos)} / {fmt_time(dur)}")
             if not self.seek_dragging:
                 self.seek_var.set(min(pos, dur))
-        self.play_btn.config(text="❚❚ 일시정지 (F5)" if e.mr_playing else "▶ 재생 (F5)")
+        self._set_text(self.play_btn, "❚❚ 일시정지 (F5)" if e.mr_playing else "▶ 재생 (F5)")
         if e.mr_ended:
             e.mr_ended = False
             if self.mr_rec_together and self.auto_stop_var.get() and e.recording:
@@ -1603,9 +1761,9 @@ class App:
             if f0:
                 m = int(round(69 + 12 * np.log2(f0 / 440.0)))
                 names = ["도", "도#", "레", "레#", "미", "파", "파#", "솔", "솔#", "라", "라#", "시"]
-                self.at_lbl.config(text=f"감지된 음: {f0:6.1f} Hz  ({names[m % 12]}{m // 12 - 1})")
+                self._set_text(self.at_lbl, f"감지된 음: {f0:6.1f} Hz  ({names[m % 12]}{m // 12 - 1})")
             else:
-                self.at_lbl.config(text="감지된 음: -")
+                self._set_text(self.at_lbl, "감지된 음: -")
 
         if e.recording:
             s = int(e.rec_frames / e.sr)
@@ -1623,6 +1781,20 @@ class App:
             self.root.destroy()
 
 
+def tune_process():
+    """화면 갱신이나 다른 프로그램 때문에 오디오 처리가 밀리지 않게 한다."""
+    sys.setswitchinterval(0.0005)   # 화면 쪽 코드가 오디오 스레드에 더 빨리 양보 (기본 5ms)
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            k = ctypes.WinDLL("kernel32")
+            k.GetCurrentProcess.restype = ctypes.c_void_p
+            k.SetPriorityClass.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+            k.SetPriorityClass(k.GetCurrentProcess(), 0x8000)  # 보통보다 높음
+        except Exception:
+            pass
+
+
 def main():
     # exe(창 모드)에서는 stdout/stderr 가 없어 print 가 오류를 내므로 대체
     if sys.stdout is None:
@@ -1635,6 +1807,7 @@ def main():
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except Exception:
             pass
+    tune_process()
     root = tk.Tk()
     ico = Path(__file__).with_name("icon.ico")
     if sys.platform == "win32" and ico.exists():
@@ -1648,6 +1821,8 @@ def main():
         pass
     App(root)
     disable_ime(root)
+    gc.collect()
+    gc.freeze()   # 시작할 때 만든 객체는 청소 대상에서 제외 → 재생 중 멈칫거림 감소
     root.mainloop()
 
 

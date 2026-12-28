@@ -17,8 +17,8 @@ try:
 except Exception:  # 패키지가 없으면 PATH 의 ffmpeg 사용
     FFMPEG = "ffmpeg"
 
-# 윈도우에서 ffmpeg 실행 시 검은 콘솔 창이 뜨지 않게
-_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+# 윈도우에서 ffmpeg 실행 시 검은 콘솔 창이 뜨지 않게 + 오디오 처리를 방해하지 않게 낮은 우선순위로
+_NO_WINDOW = 0x08000000 | 0x00004000 if sys.platform == "win32" else 0
 
 
 def _run(cmd):
