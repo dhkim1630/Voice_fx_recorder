@@ -9,6 +9,7 @@ numpy/scipy 로 벡터화되어 있어 파이썬에서도 실시간 처리가 �
 설명(desc)이 붙어 있습니다.
 """
 import bisect
+import functools
 import math
 
 import numpy as np
@@ -205,7 +206,7 @@ def _yin(frame, sr, fmin=70.0, fmax=1000.0, thresh=0.15):
     a, b, c = dn[t - 1], dn[t], dn[t + 1]
     den = a - 2 * b + c
     shift = 0.5 * (a - c) / den if abs(den) > 1e-12 else 0.0
-    return sr / (t + shift)
+    return sr / (t + min(1.0, max(-1.0, shift)))
 
 
 def _biquad_sos(kind, fs, f, gain_db=0.0, q=0.707):
@@ -233,6 +234,17 @@ def _biquad_sos(kind, fs, f, gain_db=0.0, q=0.707):
     return [b[0] / a[0], b[1] / a[0], b[2] / a[0], 1.0, a[1] / a[0], a[2] / a[0]]
 
 
+@functools.lru_cache(maxsize=512)
+def _butter_cached(order, freq, btype, fs):
+    return signal.butter(order, freq, btype=btype, fs=fs, output="sos")
+
+
+def _butter(order, freq, btype, fs, output="sos"):
+    """필터 설계는 느려서(보코더는 16개) 효과를 켤 때 소리가 밀릴 수 있으므로 결과를 재사용한다."""
+    freq = tuple(float(f) for f in freq) if np.ndim(freq) else float(freq)
+    return _butter_cached(order, freq, btype, fs).copy()
+
+
 class _SosFilter(Effect):
     """scipy sos 필터 공통 처리 (상태 유지 + 파라미터 바뀌면 재설계)."""
 
@@ -248,10 +260,18 @@ class _SosFilter(Effect):
         self._last = self._key()
 
     def filt(self, x):
-        if self._key() != self._last:
-            self.sos = self.design()
-            self._last = self._key()
+        key = self._key()
+        old = None
+        if key != self._last:
+            sos = self.design()
+            if sos.shape != self.sos.shape:   # 기울기 변경: 필터 단수가 달라 이전 상태를 못 씀
+                old, _ = signal.sosfilt(self.sos, x, zi=self.zi)
+                self.zi = np.zeros((sos.shape[0], 2))
+            self.sos = sos
+            self._last = key
         y, self.zi = signal.sosfilt(self.sos, x, zi=self.zi)
+        if old is not None:                   # 옛 필터 → 새 필터로 부드럽게 전환
+            y = old + (y - old) * np.linspace(0.0, 1.0, len(x))
         return y.astype(np.float32)
 
 
@@ -358,8 +378,9 @@ class _Psola:
     지연: 약 36ms (48kHz 기준, 75Hz 낮은 목소리까지 처리하기 위한 최소값).
     """
 
-    def __init__(self, sr, n_voices=1, fmin=75.0, fmax=1000.0):
+    def __init__(self, sr, n_voices=1, fmin=75.0, fmax=1000.0, fast=False):
         self.sr = sr
+        self.fast = fast                           # 말 시작을 더 빨리 잡기 (오토튠)
         self.Tmax = int(sr / fmin)
         self.Tmin = max(8, int(sr / fmax))
         self.U = max(32, int(0.005 * sr))          # 무성음 조각 간격 5ms
@@ -398,9 +419,21 @@ class _Psola:
             f = _yin(fr, self.sr, self.sr / self.Tmax, self.sr / self.Tmin, 0.2)
             if f:
                 T = self.sr / f
+        onset = False
+        if self.fast and self.T <= 0 and float(np.mean(fr[-512:] ** 2)) > 1e-6:
+            # 말이 막 시작됨: 최근 짧은 구간만 보고 확실하면 바로 인정 (긴 창은 앞의 무음 때문에 늦음)
+            f = _yin(fr[-self.N // 2:], self.sr, 2.2 * self.sr / (self.N // 2), 500.0, 0.12)
+            if f:
+                T, onset = self.sr / f, True
         self.raw = self.raw[1:] + [T]
         voiced = [v for v in self.raw if v > 0]
-        if len(voiced) >= 2 and T > 0:
+        if onset:
+            self.T = T
+            # 아직 소리로 나가지 않은 '무성음' 표시는 지우고 유성음으로 다시 잡음
+            used = max(v["ts"] for v in self.voices) + self.U
+            while len(self.mpos) > 1 and self.mpos[-1] > used and not self.mv[-1]:
+                self.mpos.pop(), self.mT.pop(), self.mv.pop()
+        elif len(voiced) >= 2 and T > 0:
             med = float(np.median(voiced))
             # 한 번 튀는 옥타브 오류는 무시
             T = med if abs(T / med - 1) > 0.3 else T
@@ -514,7 +547,7 @@ def _nearest_scale_note(m, key, steps, prev=None, hyst=0.15):
     base = int(math.floor(m))
     cands = [q for q in range(base - 12, base + 14) if allowed(q)]
     best = min(cands, key=lambda q: abs(q - m))
-    if prev is not None and allowed(prev) and abs(m - prev) < abs(m - best) + hyst and abs(m - prev) < 1.0:
+    if prev is not None and allowed(prev) and abs(m - prev) < abs(m - best) + hyst and (len(steps) < 7 or abs(m - prev) < 1.0):
         return prev
     return best
 
@@ -542,7 +575,7 @@ class HighPass(_SosFilter):
 
     def design(self):
         order = (2, 4, 8)[self.iv("slope")]
-        return signal.butter(order, self.v("cutoff"), btype="highpass", fs=self.sr, output="sos")
+        return _butter(order, self.v("cutoff"), btype="highpass", fs=self.sr, output="sos")
 
     def process(self, x):
         return self.filt(x)
@@ -635,8 +668,8 @@ class DeEsser(Effect):
 
     def _design(self):
         f = min(self.v("freq"), self.sr * 0.42)
-        lp = signal.butter(2, f, "lowpass", fs=self.sr, output="sos")
-        hp = signal.butter(2, f, "highpass", fs=self.sr, output="sos")
+        lp = _butter(2, f, "lowpass", fs=self.sr, output="sos")
+        hp = _butter(2, f, "highpass", fs=self.sr, output="sos")
         self.lp = np.vstack((lp, lp))          # 링크위츠-라일리 4차 (합치면 평탄)
         self.hp = np.vstack((hp, hp))
         self.zl = np.zeros((2, 2))
@@ -769,8 +802,10 @@ class Limiter(Effect):
 # ============================================================================
 NOTE_NAMES = ["C (도)", "C#", "D (레)", "D#", "E (미)", "F (파)", "F#", "G (솔)", "G#",
               "A (라)", "A#", "B (시)"]
-SCALES = ["메이저 (장조)", "마이너 (단조)", "반음 전체"]
-_SCALE_STEPS = [(0, 2, 4, 5, 7, 9, 11), (0, 2, 3, 5, 7, 8, 10), tuple(range(12))]
+SCALES = ["메이저 (장조)", "마이너 (단조)", "반음 전체",
+          "펜타토닉 메이저 (5음)", "펜타토닉 마이너 (5음)", "메이저 화음 (3음, 극적)", "마이너 화음 (3음, 극적)"]
+_SCALE_STEPS = [(0, 2, 4, 5, 7, 9, 11), (0, 2, 3, 5, 7, 8, 10), tuple(range(12)),
+                (0, 2, 4, 7, 9), (0, 3, 5, 7, 10), (0, 4, 7), (0, 3, 7)]
 
 
 class AutoTune(Effect):
@@ -781,16 +816,22 @@ class AutoTune(Effect):
     params = [
         Param("key", "키", 0, 11, 0, desc="노래의 키(으뜸음). 모르면 음계를 '반음 전체'로 두세요.", choices=NOTE_NAMES),
         Param("scale", "음계", 0, 2, 2, choices=SCALES,
-              desc="메이저/마이너: 그 키의 음으로만 맞춤. 반음 전체: 가장 가까운 반음으로 맞춤(키 상관없음)."),
+              desc="메이저/마이너: 그 키의 음으로만 맞춤. 반음 전체: 가장 가까운 반음으로 맞춤(키 상관없음). "
+                   "5음·3음: 쓰는 음이 적어 음이 크게 뚝뚝 꺾이는 극적인 효과(보정 속도 0과 함께)."),
         Param("speed", "보정 속도 (ms)", 0, 200, 15, 5,
               "음정을 맞추는 데 걸리는 시간. 0 = 즉시(딱딱 꺾이는 기계음), 40~100 = 자연스러운 보정."),
         Param("amount", "보정 강도 (%)", 0, 100, 100, 1, "100 이면 정확히 맞추고, 50 이면 틀린 만큼의 절반만 고칩니다."),
         Param("mix", "믹스 (%)", 0, 100, 100, 1, "보정된 목소리의 비율. 100 이면 보정된 목소리만."),
+        Param("expand", "억양 과장 (%)", 100, 400, 100, 10,
+              "말의 높낮이를 키운 뒤 음에 맞춥니다. 짧게 말해도 음이 크게 꺾입니다. "
+              "100 = 원래대로, 200~300 = 말할 때 추천. 노래할 때는 멜로디가 달라지니 100으로 두세요."),
     ]
 
     def reset(self):
-        self.ps = _Psola(self.sr)
+        self.ps = _Psola(self.sr, fast=True)
         self.dry = _Delay(self.ps.L)
+        self.center = None      # 평소 말하는 음 높이 (억양 과장의 기준)
+        self.last_ts = -1e18
         self.note = None
         self.corr = 0.0
         self.detected = None
@@ -798,9 +839,22 @@ class AutoTune(Effect):
     def _ratio(self, f0, T):
         m = _midi(f0)
         steps = _SCALE_STEPS[self.iv("scale")]
-        self.note = _nearest_scale_note(m, self.iv("key"), steps, self.note)
+        ts = self.ps.voices[0]["ts"]
+        onset = ts - self.last_ts > 0.03 * self.sr      # 새 음절 시작
+        self.last_ts = ts
+        want = m
+        if self.center is None:
+            self.center = m
+        far = abs(m - self.center) > 9      # 평소 음과 너무 멀면 (말끝 잔향·옥타브 오류) 기준을 천천히만 옮김
+        self.center += (m - self.center) * (1 - math.exp(-(T / self.sr) / (6.0 if far else 1.0)))
+        ex = self.v("expand") / 100
+        if ex > 1 and not far:
+            want = m + max(-12.0, min(12.0, (m - self.center) * (ex - 1)))
+        self.note = _nearest_scale_note(want, self.iv("key"), steps, self.note)
         target = (self.note - m) * self.v("amount") / 100
         ms = self.v("speed")
+        if onset and ms <= 30:      # 빠른 설정: 음절 첫소리부터 바로 맞춤 (느린 설정은 자연스럽게 따라감)
+            ms = 0
         a = 1.0 if ms <= 0 else 1 - math.exp(-(T / self.sr) / (ms / 1000))
         self.corr += (target - self.corr) * a
         return 2 ** (self.corr / 12)
@@ -889,7 +943,7 @@ class Doubling(Effect):
     def reset(self):
         self.ring = Ring(self.sr)
         self.dr = [_Drift(self.sr, 0.7, 11), _Drift(self.sr, 0.55, 23)]
-        self.lp = signal.butter(2, min(9000, self.sr * 0.4), "lowpass", fs=self.sr, output="sos")
+        self.lp = _butter(2, min(9000, self.sr * 0.4), "lowpass", fs=self.sr, output="sos")
         self.zi = np.zeros((1, 2))
 
     def process(self, x):
@@ -949,7 +1003,7 @@ class GenderShift(Effect):
 
     def reset(self):
         self.ps = _Psola(self.sr)
-        self.hp = signal.butter(2, min(3000, self.sr * 0.4), "highpass", fs=self.sr, output="sos")
+        self.hp = _butter(2, min(3000, self.sr * 0.4), "highpass", fs=self.sr, output="sos")
         self.zi = np.zeros((1, 2))
         self.rng = np.random.default_rng(5)
         self.env = 0.0
@@ -1045,13 +1099,13 @@ class Vocoder(Effect):
         sr = self.sr
         top = min(7500.0, sr * 0.42)
         edges = np.geomspace(110.0, top, self.BANDS + 1)
-        self.sos = [signal.butter(2, [edges[i], edges[i + 1]], "bandpass", fs=sr, output="sos")
+        self.sos = [_butter(2, [edges[i], edges[i + 1]], "bandpass", fs=sr, output="sos")
                     for i in range(self.BANDS)]
         self.zb = [np.zeros((s.shape[0], 2, 2)) for s in self.sos]
         a = math.exp(-2 * math.pi * 35 / sr)            # 엔벨로프 추적 (약 5ms)
         self.eb, self.ea = [1 - a], [1, -a]
         self.ze = [np.zeros((2, 1)) for _ in self.sos]
-        self.hp = signal.butter(4, min(5500, sr * 0.42), "highpass", fs=sr, output="sos")
+        self.hp = _butter(4, min(5500, sr * 0.42), "highpass", fs=sr, output="sos")
         self.zhp = np.zeros((2, 2))
         self.phases = np.zeros(3)
         self.hist = np.zeros(2048)
@@ -1158,7 +1212,7 @@ class Distortion(Effect):
         self.h = signal.firwin(47, 0.45) * 1.0
         self.zu = np.zeros(len(self.h) - 1)
         self.zd = np.zeros(len(self.h) - 1)
-        self.hp = signal.butter(1, 90, "highpass", fs=self.sr, output="sos")
+        self.hp = _butter(1, 90, "highpass", fs=self.sr, output="sos")
         self.zhp = np.zeros((1, 2))
         self._tone = None
 
@@ -1183,7 +1237,7 @@ class Distortion(Effect):
         y = y[::2]
         tone = min(self.v("tone"), self.sr * 0.45)
         if self._tone is None or self._tone[0] != tone:
-            sos = signal.butter(2, tone, "lowpass", fs=self.sr, output="sos")
+            sos = _butter(2, tone, "lowpass", fs=self.sr, output="sos")
             self._tone = (tone, sos, np.zeros((1, 2)) if self._tone is None else self._tone[2])
         _, sos, zt = self._tone
         y, zt = signal.sosfilt(sos, y, zi=zt)
@@ -1250,7 +1304,7 @@ class Telephone(Effect):
     def _design(self, mode):
         lo, hi = self._BANDS[mode]
         hi = min(hi, self.sr * 0.42)
-        sos = signal.butter(3 if mode != 1 else 4, [lo, hi], "bandpass", fs=self.sr, output="sos")
+        sos = _butter(3 if mode != 1 else 4, [lo, hi], "bandpass", fs=self.sr, output="sos")
         if mode == 2:   # 확성기 나팔 공진
             sos = np.vstack((sos, _biquad_sos("peak", self.sr, 1800, 9, 1.8)))
         self.sos = sos
@@ -1784,6 +1838,12 @@ PRESETS = {
                     {"hpf": {"cutoff": 100}, "autotune": {"speed": 0},
                      "double": {"amount": 25, "detune": 5},
                      "reverb": {"room": 50, "mix": 15}, "limiter": {}}),
+    "극적 오토튠": ("세 음으로만 크게 꺾이는 과장된 오토튠 (노래에 맞춰 키를 바꾸세요)",
+               {"hpf": {"cutoff": 150}, "comp": {"threshold": -24, "ratio": 4, "attack": 8, "makeup": 6},
+                "autotune": {"key": 3, "scale": 5, "speed": 0}, "limiter": {}}),
+    "말 오토튠": ("짧게 말해도 음이 크게 꺾이는 말하기용 오토튠",
+              {"hpf": {"cutoff": 150}, "comp": {"threshold": -24, "ratio": 4, "attack": 8, "makeup": 6},
+               "autotune": {"key": 3, "scale": 3, "speed": 0, "expand": 250}, "limiter": {}}),
     "혼자 화음": ("3도 · 5도 위 목소리가 같이 불러 주는 화음",
               {"hpf": {"cutoff": 100}, "harmony": {"chord": 4, "level": 50},
                "reverb": {"room": 70, "mix": 25}, "limiter": {}}),

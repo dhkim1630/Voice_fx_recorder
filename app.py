@@ -25,8 +25,10 @@ import numpy as np
 import sounddevice as sd
 
 import mr as mrlib
-from effects import DISPLAY_ORDER, HOTKEYS, PRESETS, TAB_DESC, TABS, create_effects
+from applog import Stats, db, diagnose, log
+from effects import DISPLAY_ORDER, HOTKEYS, NOTE_NAMES, PRESETS, SCALES, TAB_DESC, TABS, create_effects
 
+VERSION = "4.0"
 BLOCKSIZE = 512
 
 
@@ -61,6 +63,17 @@ def save_app_settings(d):
                                                       encoding="utf-8")
     except Exception:
         pass
+
+
+_SOLFA = ["도", "도#", "레", "레#", "미", "파", "파#", "솔", "솔#", "라", "라#", "시"]
+_NOTES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+
+
+def song_key_name(tonic, minor):
+    return f"{_NOTES[tonic]} {'마이너' if minor else '메이저'} ({_SOLFA[tonic]})"
+
+
+SONG_KEYS = [song_key_name(i, m) for m in (False, True) for i in range(12)]
 
 
 class Tooltip:
@@ -343,6 +356,7 @@ class AudioEngine:
         self.sr = 48000
         self.out_latency = 0.0
         self.monitor = True
+        self.monitor_vol = 1.0    # 내 목소리 듣기 볼륨 (송출·녹음에는 영향 없음)
         self.input_gain = 1.0
         self.master = 1.0
         self.in_peak = 0.0
@@ -363,6 +377,7 @@ class AudioEngine:
         self.vmic_with_mr = False
         # 합칠 때 쓰는 리미터 (헤드폰 / 녹음 / 송출)
         self.lim_out, self.lim_rec, self.lim_vm = MixLimiter(), MixLimiter(), MixLimiter()
+        self.stats = Stats()      # 로그용 측정값
         # 끊김 진단용 횟수
         self.slow = 0             # 처리가 제시간에 끝나지 못함
         self.dev_glitch = 0       # 장치가 끊김을 알려옴 (마이크·헤드폰)
@@ -378,6 +393,12 @@ class AudioEngine:
 
     def _note(self, t0, frames, status):
         t1 = time.perf_counter()
+        st = self.stats
+        st.cb += 1
+        st.busy += t1 - t0
+        st.worst = max(st.worst, t1 - t0)
+        if status:
+            st.status[f"장치:{status}"] += 1
         if t0 < self.count_from:
             vm = self.vmic
             if vm is not None:
@@ -405,8 +426,16 @@ class AudioEngine:
         x = indata[:, 0].astype(np.float32) * self.input_gain
         raw = x
         for fx in self.effects:
-            x = fx.run(x)
+            try:
+                x = fx.run(x)
+            except Exception as e:   # 효과 하나가 실패해도 그 효과만 건너뛰고 소리는 계속 내보냄
+                self.stats.fail(f"효과 '{fx.name}' 처리", e)
+                fx.reset()
         y = np.clip(x * self.master, -1.0, 1.0).astype(np.float32)
+
+        st = self.stats
+        st.peak("mic", indata)
+        st.peak("voice", y)
 
         # MR 재생 블록
         data = self.mr
@@ -415,6 +444,7 @@ class AudioEngine:
         pos = self.mr_pos
         if playing:
             mr_out = self._slice(data, pos, frames) * self.mr_vol
+            st.peak("mr", mr_out)
             self.mr_pos = pos + frames
             if self.mr_pos >= len(data):
                 self.mr_playing = False
@@ -453,6 +483,7 @@ class AudioEngine:
             if self.vmic_with_mr and mr_sync is not None:
                 s = self.lim_vm.process(y + mr_sync.mean(axis=1), self.sr)
             vm.push(s)
+            st.peak("send", s)
         return y, mr_out
 
     def _cb_duplex(self, indata, outdata, frames, time_info, status):
@@ -462,13 +493,14 @@ class AudioEngine:
             ch = outdata.shape[1]
             out = np.zeros((frames, ch), np.float32)
             if self.monitor:
-                out += y[:, None]
+                out += y[:, None] * self.monitor_vol
             if mr_out is not None:
                 out += mr_out if ch == 2 else mr_out.mean(axis=1, keepdims=True)
             outdata[:] = self.lim_out.process(out, self.sr)
+            self.stats.peak("phones", outdata)
         except Exception as e:  # 콜백에서 예외가 나면 스트림이 멈추므로 방어
             outdata.fill(0)
-            print("audio error:", e, file=sys.stderr)
+            self.stats.fail("소리 처리", e)
         self._note(t0, frames, status)
 
     def _cb_input(self, indata, frames, time_info, status):
@@ -476,7 +508,7 @@ class AudioEngine:
         try:
             self._process(indata, frames)
         except Exception as e:
-            print("audio error:", e, file=sys.stderr)
+            self.stats.fail("소리 처리", e)
         self._note(t0, frames, status)
 
     # -- 시작/정지 ---------------------------------------------------------
@@ -526,7 +558,17 @@ class AudioEngine:
             self.out_latency = 0.0
             total = float(lat)
         total += BLOCKSIZE / sr
+        log("오디오", f"시작: {api} · {sr} Hz · 마이크 '{din['name']}' · 헤드폰 "
+                      f"'{'(출력 안 함)' if out_dev is None else dout['name']}' · 장치 지연 {self._lat_ms(self.stream)} ms")
         return sr, api, total
+
+    @staticmethod
+    def _lat_ms(st):
+        try:
+            v = st.latency
+            return " / ".join(f"{x * 1000:.0f}" for x in (v if isinstance(v, (tuple, list)) else (v,)))
+        except Exception:
+            return "?"
 
     def start_vmic(self, dev):
         self.stop_vmic()
@@ -537,14 +579,22 @@ class AudioEngine:
         lat = max(0.03, float(info.get("default_low_output_latency", 0.0)))
 
         def cb(outdata, frames, time_info, status):
-            outdata[:] = fifo.pull(frames)[:, None]
-            if status and time.perf_counter() > self.count_from:
-                self.vm_glitch += 1
+            try:
+                outdata[:] = fifo.pull(frames)[:, None]
+            except Exception as e:  # 예외가 새어 나가면 송출이 아예 멈추므로 방어
+                outdata.fill(0)
+                self.stats.fail("가상 케이블", e)
+            self.stats.vm_cb += 1
+            if status:
+                self.stats.status[f"가상 케이블:{status}"] += 1
+                if time.perf_counter() > self.count_from:
+                    self.vm_glitch += 1
 
         st = sd.OutputStream(device=dev, samplerate=self.sr, blocksize=BLOCKSIZE, channels=ch,
                              dtype="float32", latency=lat, callback=cb,
                              extra_settings=_wasapi_extra(dev))
         st.start()
+        log("송출", f"시작: {info['name']} · {self.sr} Hz · {ch}채널 · 장치 지연 {self._lat_ms(st)} ms")
         self.vmic_stream = st
         self.vmic = fifo
         self.reset_glitches()
@@ -621,7 +671,14 @@ class App:
         self.app_settings = load_app_settings()
         Tooltip.enabled = bool(self.app_settings.get("help", True))
         self.help_var = tk.BooleanVar(value=Tooltip.enabled)
+        self._fx_busy = False          # 효과/프리셋 전환 중에는 다른 효과·프리셋을 못 누르게 함
+        self.preset_btns = []
         self._texts = {}
+        self.log_win = None
+        self._log_state = {}
+        self._log_hints = None
+        self._log_errs = set()
+        self._log_next = time.perf_counter() + 2
         self.disp_in = 0.0
         self.disp_out = 0.0
 
@@ -633,6 +690,9 @@ class App:
         self.mr_rec_together = False   # "MR+녹음" 으로 함께 시작했는지
         self.mr_paused_by_rec = False
         self.seek_dragging = False
+        self.song_path = None          # 노래 키를 분석한 파일
+        self.song_base = None          # 원래(키 조절 전) 노래 키: (으뜸음 0~11, 마이너 여부)
+        self.song_note = ""            # 자동 분석 결과 설명
         self.jobs = queue.Queue()      # 백그라운드 작업 결과
         self.busy = False
         self.video = mrlib.VideoPlayer()
@@ -738,6 +798,7 @@ class App:
             self.engine.start_vmic(dev)
         except Exception as e:
             self.vmic_var.set(False)
+            log.exception("오류", f"가상 마이크 시작 실패: 장치 {dev} '{self.vmic_cb.get()}'", e)
             messagebox.showerror("가상 마이크 실패",
                                  f"{e}\n\n드라이버를 'MME' 로 바꿔 보거나, 다른 장치를 선택해 보세요.")
             return
@@ -770,12 +831,21 @@ class App:
         ttk.Button(r1, text="⏮ 처음으로 (F6)", command=self.mr_rewind).pack(side="left", padx=2)
 
         self.seek_var = tk.DoubleVar(value=0)
-        self.seek = ttk.Scale(r1, from_=0, to=1, variable=self.seek_var, length=260)
+        self.seek = ttk.Scale(r1, from_=0, to=1, variable=self.seek_var, length=200)
         self.seek.pack(side="left", padx=6)
         self.seek.bind("<ButtonPress-1>", lambda e: setattr(self, "seek_dragging", True))
         self.seek.bind("<ButtonRelease-1>", self._on_seek_release)
         self.mr_time = ttk.Label(r1, text="00:00 / 00:00", font=("Consolas", 10))
         self.mr_time.pack(side="left")
+
+        self.songkey_btn = ttk.Button(r1, text="오토튠에 적용", width=15, command=self.apply_song_key)
+        self.songkey_btn.pack(side="right", padx=(2, 4))
+        self.songkey_cb = ttk.Combobox(r1, width=14, state="disabled", values=SONG_KEYS)
+        self.songkey_cb.pack(side="right", padx=2)
+        self.songkey_cb.bind("<<ComboboxSelected>>", self._on_songkey_pick)
+        ttk.Label(r1, text="노래 키:", font=("맑은 고딕", 10, "bold")).pack(side="right")
+        self.songkey_lbl = ttk.Label(r1, text="", foreground="#555")
+        self.songkey_lbl.pack(side="right", padx=6)
 
         r1 = ttk.Frame(f)   # 둘째 줄
         r1.pack(fill="x", padx=4, pady=(0, 6))
@@ -822,6 +892,7 @@ class App:
             for name in names[r * per_row:(r + 1) * per_row]:
                 b = ttk.Button(f, text=name, command=lambda n=name: self.apply_preset(n))
                 b.pack(side="left", padx=2)
+                self.preset_btns.append(b)
                 fx_names = ", ".join(self.fx_by_key[k].name for k in PRESETS[name][1])
                 Tooltip(b, f"{PRESETS[name][0]}\n\n사용 효과: {fx_names}")
             if r == 0:
@@ -998,6 +1069,13 @@ class App:
                            "송출: 가상 마이크로 보내는 소리가 모자라거나 넘침\n"
                            "장치: 마이크·헤드폰 장치에서 끊김 (드라이버를 바꿔 보세요)\n"
                            "처리: 효과 계산이 제시간에 못 끝남 (효과를 줄이거나 다른 프로그램을 닫아 보세요)"),
+            ("songkey_cb", "지금 MR 의 키입니다. MR 을 불러오면 자동으로 분석하고, MR 키를 바꾸면 함께 바뀝니다.\n"
+                           "자동 분석은 틀릴 수 있습니다. 정확한 키를 알면 직접 고르세요."),
+            ("songkey_btn", "오토튠의 키와 음계를 이 노래에 맞춥니다. (오토튠을 켜지는 않습니다)\n"
+                            "피치·성별 변환이 켜져 있으면 바뀌는 높이까지 계산합니다."),
+            ("mon_scale", "내 귀에 들리는 내 목소리 크기만 줄이거나 키웁니다.\n"
+                          "송출·녹음되는 목소리와 MR 크기는 바뀌지 않습니다."),
+            ("log_btn", "문제가 생겼을 때 원인을 찾는 데 쓰는 기록을 보고, 원하는 곳에 저장합니다."),
             ("help_chk", "체크하면 버튼·슬라이더에 마우스를 올렸을 때 설명이 나옵니다."),
             ("all_off_btn", "켜져 있는 모든 효과를 끕니다. (슬라이더 값은 그대로)"),
             ("sing_btn", "MR 을 처음부터 재생하면서 동시에 녹음을 시작합니다."),
@@ -1020,11 +1098,13 @@ class App:
         meters = ttk.Frame(f)
         meters.grid(row=0, column=0, rowspan=2, padx=6, pady=4, sticky="w")
         ttk.Label(meters, text="입력").grid(row=0, column=0, sticky="w")
-        self.in_meter = tk.Canvas(meters, width=220, height=14, bg="#222", highlightthickness=0)
+        self.in_meter = tk.Canvas(meters, width=180, height=14, bg="#222", highlightthickness=0)
         self.in_meter.grid(row=0, column=1, padx=4, pady=2)
         ttk.Label(meters, text="목소리").grid(row=1, column=0, sticky="w")
-        self.out_meter = tk.Canvas(meters, width=220, height=14, bg="#222", highlightthickness=0)
+        self.out_meter = tk.Canvas(meters, width=180, height=14, bg="#222", highlightthickness=0)
         self.out_meter.grid(row=1, column=1, padx=4, pady=2)
+        self.log_btn = ttk.Button(meters, text="로그 보기 / 저장", command=self.open_log)
+        self.log_btn.grid(row=2, column=1, padx=4, pady=(6, 0), sticky="w")
 
         vols = ttk.Frame(f)
         vols.grid(row=0, column=1, rowspan=2, padx=6)
@@ -1033,13 +1113,19 @@ class App:
         self.in_gain.trace_add("write", lambda *a: self._set_engine("input_gain", self.in_gain, 100))
         self.master.trace_add("write", lambda *a: self._set_engine("master", self.master, 100))
         g = tk.Scale(vols, label="마이크 증폭 (%)", from_=0, to=400, orient="horizontal",
-                     variable=self.in_gain, length=140, takefocus=0)
+                     variable=self.in_gain, length=112, takefocus=0)
         g.grid(row=0, column=0)
         self.bind_wheel(g, self.in_gain, 0, 400, 5)
         m = tk.Scale(vols, label="목소리 볼륨 (%)", from_=0, to=200, orient="horizontal",
-                     variable=self.master, length=140, takefocus=0)
+                     variable=self.master, length=112, takefocus=0)
         m.grid(row=0, column=1)
         self.bind_wheel(m, self.master, 0, 200, 5)
+        self.mon_vol = tk.DoubleVar(value=100)
+        self.mon_vol.trace_add("write", lambda *a: self._set_engine("monitor_vol", self.mon_vol, 100))
+        self.mon_scale = tk.Scale(vols, label="듣기 볼륨 (%)", from_=0, to=200, orient="horizontal",
+                                  variable=self.mon_vol, length=112, takefocus=0)
+        self.mon_scale.grid(row=1, column=0)
+        self.bind_wheel(self.mon_scale, self.mon_vol, 0, 200, 5)
 
         opts = ttk.Frame(f)
         opts.grid(row=0, column=2, rowspan=2, padx=6, sticky="w")
@@ -1100,6 +1186,14 @@ class App:
         pick = next((i for i, n in enumerate(names) if "WASAPI" in n), 0)
         self.api_cb.current(pick)
         self.fill_device_lists()
+        try:
+            devs = sd.query_devices()
+            rows = [f"{i:3d} {self.apis[d['hostapi']]['name']} | {d['name']} | 입력 {d['max_input_channels']} "
+                    f"출력 {d['max_output_channels']} | {d['default_samplerate']:.0f} Hz"
+                    for i, d in enumerate(devs)]
+            log("장치", "목록\n" + "\n".join(rows))
+        except Exception as e:
+            log.exception("오류", "장치 목록 기록 실패", e)
 
     def fill_device_lists(self):
         api = self.apis[self.api_cb.current()]
@@ -1123,6 +1217,8 @@ class App:
         # 가상 마이크 후보: 가상 케이블로 보이는 장치를 앞에
         keys = ("cable input", "voicemeeter", "virtual", "vb-audio")
         virt = [i for i in self.out_ids if any(k in devs[i]["name"].lower() for k in keys)]
+        # 새 VB-Cable 에는 이름이 비슷한 "CABLE In 16ch" 도 있으므로 "CABLE Input" 을 항상 먼저
+        virt.sort(key=lambda i: "cable input" not in devs[i]["name"].lower())
         self.vm_ids = virt + [i for i in self.out_ids if i not in virt]
         self.vmic_cb["values"] = [devs[i]["name"] for i in self.vm_ids]
         if virt:
@@ -1138,6 +1234,7 @@ class App:
             if self.engine.recording:
                 self.toggle_record()
             self.engine.stop()
+            log("오디오", "정지")
             self.video.stop()
             self.vmic_cb.config(state="readonly")
             if self.vmic_var.get():
@@ -1155,6 +1252,8 @@ class App:
         try:
             sr, api, total_lat = self.engine.start(in_dev, out_dev)
         except Exception as e:
+            log.exception("오류", f"오디오 시작 실패: {self.api_cb.get()} · 마이크 '{self.in_cb.get()}' · "
+                                  f"헤드폰 '{self.out_cb.get()}'", e)
             messagebox.showerror(
                 "오디오 시작 실패",
                 f"{e}\n\n해결 방법:\n"
@@ -1228,7 +1327,8 @@ class App:
             try:
                 data = mrlib.decode_audio(path, sr, key)
                 video = mrlib.has_video(path)
-                self.jobs.put(("decoded", path, title, key, sr, data, video, resume_at))
+                peak = max(float(np.abs(data[i:i + sr]).max()) for i in range(0, len(data), sr))
+                self.jobs.put(("decoded", path, title, key, sr, data, video, resume_at, peak))
             except Exception as e:
                 self.jobs.put(("error", "MR 불러오기 실패", str(e)))
         threading.Thread(target=work, daemon=True).start()
@@ -1238,27 +1338,115 @@ class App:
         if kind == "status":
             self.mr_status.config(text=job[1])
         elif kind == "downloaded":
+            log("MR", "다운로드 완료")
             self._start_decode(job[1], job[2], int(self.key_var.get()))
         elif kind == "decoded":
-            _, path, title, key, sr, data, video, resume_at = job
+            _, path, title, key, sr, data, video, resume_at, peak = job
             self._set_busy(False)
             if sr != self.engine.sr:  # 디코딩 중에 장치가 바뀐 경우
                 self._start_decode(path, title, key, resume_at)
                 return
+            linked = path == self.song_path and self._songkey_linked()
             self.mr_path, self.mr_title, self.mr_key_loaded = path, title, key
+            if path != self.song_path:
+                self._analyze_song_key(path, key, sr, data)
+            elif linked:            # 노래 키에 맞춰 둔 오토튠은 MR 키를 바꾸면 함께 따라감
+                self.apply_song_key()
+            self._show_song_key()
             self.mr_has_video = video
             self.engine.mr = data
+            log("MR", f"준비됨: 길이 {fmt_time(len(data) / sr)} · {sr} Hz · 키 {key:+d} · "
+                      f"최대 음량 {db(peak):.1f} dB · 영상 {'있음' if video else '없음'}")
             self.engine.mr_pos = int(min(resume_at, len(data) / sr) * sr)
             self.seek.config(to=max(1.0, len(data) / sr))
             k = f"  (키 {key:+d})" if key else ""
             self.mr_status.config(text=f"♪ {title}{k}")
             self._update_video_window()
             self._restart_video()
+        elif kind == "songkey":
+            _, path, key, res = job
+            if path == self.song_path and self.song_base is None:     # 그 사이 직접 고르지 않았으면
+                if res is None:
+                    self.song_note = "못 찾음 (직접 선택)"
+                    log("MR", "노래 키 분석: 찾지 못함")
+                else:
+                    tonic, minor, conf = res
+                    self.song_base = ((tonic - key) % 12, bool(minor))
+                    self.song_note = "자동 분석" if conf > 0.5 else "자동 분석 (불확실)"
+                    log("MR", f"노래 키 분석: 원래 {song_key_name(*self.song_base)} · 확실도 {conf:.2f}")
+                self._show_song_key()
         elif kind == "error":
             self._set_busy(False, "MR 없음" if self.engine.mr is None else None)
             if self.engine.mr is not None:
                 self.mr_status.config(text=f"♪ {self.mr_title}")
+            log("오류", f"{job[1]}: {job[2][-800:]}")
             messagebox.showerror(job[1], job[2][-800:])
+
+    # -- 노래 키 -------------------------------------------------------------
+    def _analyze_song_key(self, path, key, sr, data):
+        self.song_path, self.song_base, self.song_note = path, None, "키 분석 중..."
+
+        def work():
+            try:
+                res = mrlib.analyze_key(data, sr)
+            except Exception as e:
+                log("오류", f"노래 키 분석 실패: {e!r}")
+                res = None
+            self.jobs.put(("songkey", path, key, res))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _song_key(self):
+        """지금 MR 의 키 (키 조절 반영). 모르면 None."""
+        if self.song_base is None:
+            return None
+        return (self.song_base[0] + self.mr_key_loaded) % 12, self.song_base[1]
+
+    def _show_song_key(self):
+        k = self._song_key()
+        self.songkey_cb.config(state="readonly" if self.song_path else "disabled")
+        self.songkey_cb.set(song_key_name(*k) if k else "")
+
+    def _on_songkey_pick(self, _e=None):
+        i = self.songkey_cb.current()
+        if i >= 0:
+            linked = self._songkey_linked()
+            self.song_base = ((i % 12 - self.mr_key_loaded) % 12, i >= 12)
+            self.song_note = "직접 선택"
+            log("MR", f"노래 키 직접 선택: {SONG_KEYS[i]}")
+            if linked:
+                self.apply_song_key()
+        self.songkey_cb.selection_clear()
+        self.root.focus_set()
+
+    def _songkey_target(self):
+        """노래 키에 맞는 오토튠 (키, 음계). 오토튠 뒤에서 목소리 높이를 바꾸는 효과만큼 빼 줌."""
+        k = self._song_key()
+        if k is None:
+            return None
+        shift = sum(self.fx_by_key[n].v("semitones") for n in ("pitch", "gender") if self.fx_by_key[n].enabled)
+        sc = int(self.param_vars[("autotune", "scale")].get())
+        pair = {3: (3, 4), 4: (3, 4), 5: (5, 6), 6: (5, 6)}.get(sc, (0, 1))   # 5음·3음 음계는 종류 유지
+        return int(k[0] - round(shift)) % 12, pair[k[1]]
+
+    def _songkey_linked(self):
+        return self._songkey_target() == tuple(
+            int(self.param_vars[("autotune", n)].get()) for n in ("key", "scale"))
+
+    def apply_song_key(self):
+        t = self._songkey_target()
+        if t:
+            self.param_vars[("autotune", "key")].set(t[0])
+            self.param_vars[("autotune", "scale")].set(t[1])
+            log("MR", f"오토튠을 노래 키에 맞춤: {NOTE_NAMES[t[0]]} · {SCALES[t[1]]}")
+
+    def _songkey_tick(self):
+        text, k = self.song_note, self._song_key()
+        want = int(self.key_var.get())
+        if k and want != self.mr_key_loaded and not self.busy:
+            text = "적용 시 → " + song_key_name((self.song_base[0] + want) % 12, k[1]).split(" (")[0]
+        self._set_text(self.songkey_lbl, text)
+        self._set_text(self.songkey_btn, "✓ 오토튠 맞춤" if k and self._songkey_linked() else "오토튠에 적용",
+                       state="normal" if k else "disabled")
 
     # -- MR 재생 조작 --------------------------------------------------------
     def _mr_ready(self):
@@ -1368,9 +1556,43 @@ class App:
         self.video_label.config(image=self._photo)
 
     # -- 효과 조작 -----------------------------------------------------------
+    def _fx_begin(self):
+        """효과/프리셋 전환 시작. 이미 전환 중이면 False (누른 것을 무시)."""
+        if self._fx_busy:
+            return False
+        self._fx_busy = True
+        self._fx_lock("disabled")
+        return True
+
+    def _fx_lock(self, state):
+        for b in (*self.fx_buttons.values(), *self.preset_btns, *self.custom_btns, self.all_off_btn):
+            b.config(state=state)
+
+    def _fx_end(self):
+        """바뀐 효과가 실제 소리에 모두 반영되면 잠금을 푼다."""
+        t0, ready = time.perf_counter(), None
+
+        def poll():
+            nonlocal ready
+            now, e = time.perf_counter(), self.engine
+            if e.running and now - t0 < 1.5:      # 장치가 멈춰 있어도 1.5초 뒤에는 풀림
+                if ready is None and all(fx._mix == (1.0 if fx.enabled else 0.0) for fx in e.effects):
+                    # 전환된 소리가 효과 지연과 출력 버퍼를 지나 귀에 들릴 때까지
+                    lat = sum(fx.latency() for fx in e.effects if fx.enabled) / e.sr
+                    ready = now + lat + min(0.3, max(0.0, e.out_latency))
+                if ready is None or now < ready:
+                    self.root.after(15, poll)
+                    return
+            self._fx_busy = False
+            self._fx_lock("normal")
+        poll()
+
     def toggle_fx(self, fx):
+        if not self._fx_begin():
+            return
         fx.enabled = not fx.enabled
         self.update_fx_button(fx)
+        self._fx_end()
 
     def update_fx_button(self, fx):
         btn = self.fx_buttons[fx.key]
@@ -1389,11 +1611,16 @@ class App:
             pass
 
     def all_off(self):
+        if not self._fx_begin():
+            return
         for fx in self.engine.effects:
             fx.enabled = False
             self.update_fx_button(fx)
+        self._fx_end()
 
     def apply_preset(self, name):
+        if not self._fx_begin():
+            return
         preset = PRESETS[name][1]
         for fx in self.engine.effects:
             if fx.key in preset:
@@ -1406,6 +1633,7 @@ class App:
                 fx.enabled = False
             self.update_fx_button(fx)
         self.status_flash(f"빠른 프리셋: {name}")
+        self._fx_end()
 
     @staticmethod
     def _is_typing(w):
@@ -1500,6 +1728,8 @@ class App:
             b.config(text=f"{i + 1}. (비어 있음)", bg="#eeeeee", fg="#888")
 
     def custom_click(self, i):
+        if self._fx_busy:
+            return
         if self.custom[i]["data"]:
             self.apply_settings(self.custom[i]["data"], self.custom[i]["name"])
         elif messagebox.askyesno("내 프리셋", f"{i + 1}번 칸이 비어 있습니다.\n현재 설정을 저장할까요?"):
@@ -1553,7 +1783,7 @@ class App:
             "vmic": bool(self.vmic_var.get()), "vmic_device": self.vmic_cb.get(),
             "vmic_mr": bool(self.vmic_mr_var.get()),
             "mic_gain": float(self.in_gain.get()), "voice_vol": float(self.master.get()),
-            "monitor": bool(self.monitor_var.get()),
+            "monitor": bool(self.monitor_var.get()), "monitor_vol": float(self.mon_vol.get()),
             "effects": {fx.key: {"on": fx.enabled, "values": dict(fx.values)}
                         for fx in self.engine.effects},
         }
@@ -1567,15 +1797,23 @@ class App:
         return False
 
     def apply_settings(self, d, title=""):
+        if not self._fx_begin():
+            return
+        try:
+            self._apply_settings(d, title)
+        finally:
+            self._fx_end()
+
+    def _apply_settings(self, d, title):
         notes = []
         # 1) 효과
         fx_data = d.get("effects", {})
         for fx in self.engine.effects:
             e = fx_data.get(fx.key)
             if e:
-                for k, v in e.get("values", {}).items():
-                    if (fx.key, k) in self.param_vars:
-                        self.param_vars[(fx.key, k)].set(v)
+                vals = e.get("values", {})
+                for p in fx.params:     # 예전 버전에서 저장해 없는 값은 기본값으로
+                    self.param_vars[(fx.key, p.key)].set(vals.get(p.key, p.default))
                 fx.enabled = bool(e.get("on"))
             else:
                 fx.enabled = False
@@ -1584,6 +1822,7 @@ class App:
         self.in_gain.set(d.get("mic_gain", 100))
         self.master.set(d.get("voice_vol", 100))
         self.monitor_var.set(d.get("monitor", True))
+        self.mon_vol.set(d.get("monitor_vol", 100))
         self.engine.monitor = self.monitor_var.get()
         self.vmic_mr_var.set(d.get("vmic_mr", False))
         self.engine.vmic_with_mr = self.vmic_mr_var.get()
@@ -1643,6 +1882,7 @@ class App:
         try:
             path = self.engine.start_recording(self.folder, self.voice_var.get(), self.raw_var.get())
         except Exception as e:
+            log.exception("오류", "녹음 시작 실패", e)
             messagebox.showerror("녹음 실패", str(e))
             return False
         self.rec_btn.config(text="■ 정지 (F9)", bg="#900")
@@ -1715,6 +1955,126 @@ class App:
             self._texts[w] = new
             w.config(text=text, **kw)
 
+    # -- 디버그 로그 -----------------------------------------------------------
+    def _log_poll(self):
+        """2초마다: 바뀐 설정, 오디오 상태, 자동 진단을 기록."""
+        e = self.engine
+        now = {
+            "마이크 증폭": f"{e.input_gain * 100:.0f}%", "목소리 볼륨": f"{e.master * 100:.0f}%",
+            "MR 볼륨": f"{e.mr_vol * 100:.0f}%", "내 목소리 듣기": f"켬 {e.monitor_vol * 100:.0f}%" if e.monitor else "끔",
+            "MR도 같이 보내기": "켬" if e.vmic_with_mr else "끔",
+            "내보내기": "켬" if e.vmic is not None else "끔",
+            "MR 재생": "재생" if e.mr_playing else "멈춤",
+            "싱크 보정": f"{e.sync_samples * 1000 / e.sr:.0f}ms",
+            "녹음": ("일시정지" if e.paused else "녹음 중") if e.recording else "안 함",
+            "효과": ", ".join(
+                fx.name + ("(" + " ".join(f"{k}={v:g}" for k, v in fx.values.items()) + ")" if fx.values else "")
+                for fx in e.effects if fx.enabled) or "없음",
+        }
+        diff = [f"{k}={v}" for k, v in now.items() if self._log_state.get(k) != v]
+        if diff:
+            log("설정", " · ".join(diff))
+        self._log_state = now
+
+        st = e.stats
+        while st.err:
+            where, ex = st.err.popleft()
+            if (where, repr(ex)) not in self._log_errs:   # 같은 오류는 자세한 내용을 한 번만
+                self._log_errs.add((where, repr(ex)))
+                log.exception("오류", f"{where} 중 오류", ex)
+        d = st.take()
+        flags, st.status = st.status, type(st.status)()
+        if not e.running:
+            self._log_hints = None
+            return
+        vm = e.vmic
+        ms = 1000 * d["busy"] / d["cb"] if d["cb"] else 0
+        send = ""
+        if vm is not None:
+            send = (f" 송출 {db(d['send']):.0f} | 케이블 호출 {d['vm_cb']} 버퍼 {vm.n * 1000 / e.sr:.0f}ms"
+                    f" 모자람 {vm.gaps} 넘침 {vm.skips}")
+        log("상태", f"음량(dB) 마이크 {db(d['mic']):.0f} 목소리 {db(d['voice']):.0f} MR {db(d['mr']):.0f}"
+                    f" 헤드폰 {db(d['phones']):.0f}{send} | 호출 {d['cb']} 처리 평균 {ms:.1f} 최대 {d['worst'] * 1000:.1f}ms"
+                    f" | 끊김 장치 {e.dev_glitch} 케이블 {e.vm_glitch} 처리 {e.slow}")
+        if flags:
+            log("경고", " · ".join(f"{k} x{n}" for k, n in flags.items()))
+        d.update(gain=e.input_gain, master=e.master, mr_vol=e.mr_vol, playing=e.mr_playing,
+                 vmic=vm is not None, with_mr=e.vmic_with_mr)
+        hints = diagnose(d)
+        if hints != self._log_hints:   # 같은 진단을 되풀이해서 적지 않음
+            self._log_hints = hints
+            log("진단", "\n".join(hints) if hints else "이상 없음")
+
+    def open_log(self):
+        if self.log_win is not None:
+            self.log_win.lift()
+            self.log_win.focus_set()
+            return
+        w = self.log_win = tk.Toplevel(self.root)
+        w.title("로그")
+        w.geometry("980x460")
+        bar = ttk.Frame(w)
+        bar.pack(fill="x", padx=6, pady=6)
+        ttk.Button(bar, text="로그 저장...", command=self.save_log).pack(side="left")
+        ttk.Button(bar, text="전체 복사", command=self.copy_log).pack(side="left", padx=4)
+        self.log_follow = tk.BooleanVar(value=True)
+        ttk.Checkbutton(bar, text="새 기록 따라가기", variable=self.log_follow).pack(side="left", padx=8)
+        self.log_msg = ttk.Label(bar, text="문제가 생긴 직후에 저장해 주세요.", foreground="#555")
+        self.log_msg.pack(side="left", padx=8)
+        box = ttk.Frame(w)
+        box.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+        sb = ttk.Scrollbar(box)
+        sb.pack(side="right", fill="y")
+        t = self.log_text = tk.Text(box, wrap="word", font=("맑은 고딕", 9), state="disabled",
+                                    yscrollcommand=sb.set)
+        t.pack(side="left", fill="both", expand=True)
+        sb.config(command=t.yview)
+        t.tag_config("err", foreground="#c00")
+        t.tag_config("hint", foreground="#0050b0")
+        self._log_shown = 0
+
+        def close():
+            self.log_win = None
+            w.destroy()
+        w.protocol("WM_DELETE_WINDOW", close)
+        w.bind("<Escape>", lambda e: close())
+        self._log_refresh(w)
+
+    def _log_refresh(self, w):
+        if self.log_win is not w:
+            return
+        lines, self._log_shown = log.since(self._log_shown)
+        if lines:
+            t = self.log_text
+            t.config(state="normal")
+            for ln in lines:
+                tag = "err" if "[오류]" in ln or "[경고]" in ln else "hint" if "[진단]" in ln else ""
+                t.insert("end", ln + "\n", tag)
+            extra = int(t.index("end-1c").split(".")[0]) - 6000
+            if extra > 0:
+                t.delete("1.0", f"{extra}.0")
+            t.config(state="disabled")
+            if self.log_follow.get():
+                t.see("end")
+        w.after(500, lambda: self._log_refresh(w))
+
+    def save_log(self):
+        name = f"VoiceFX_로그_{datetime.datetime.now():%Y%m%d_%H%M%S}.txt"
+        path = filedialog.asksaveasfilename(parent=self.log_win, title="로그 저장", initialfile=name,
+                                            defaultextension=".txt", filetypes=[("텍스트 파일", "*.txt")])
+        if not path:
+            return
+        try:
+            log.save(path)
+            self.log_msg.config(text=f"저장됨: {Path(path).name}", foreground="#2e7d32")
+        except Exception as e:
+            messagebox.showerror("로그 저장 실패", str(e), parent=self.log_win)
+
+    def copy_log(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(log.text())
+        self.log_msg.config(text="복사됨", foreground="#2e7d32")
+
     def _show_glitches(self):
         e = self.engine
         vm = e.vmic
@@ -1741,6 +2101,13 @@ class App:
         self._draw_meter(self.out_meter, self.disp_out)
 
         self._show_glitches()
+        self._songkey_tick()
+        if time.perf_counter() >= self._log_next:
+            self._log_next = time.perf_counter() + 2
+            try:
+                self._log_poll()
+            except Exception as ex:
+                log.exception("오류", "로그 기록 실패", ex)
 
         # MR 상태 표시
         if e.mr is not None:
@@ -1807,8 +2174,11 @@ def main():
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except Exception:
             pass
+    log.open(settings_dir() / "logs")
+    log.start(VERSION, sd)
     tune_process()
     root = tk.Tk()
+    log.install_hooks(root)
     ico = Path(__file__).with_name("icon.ico")
     if sys.platform == "win32" and ico.exists():
         try:

@@ -103,6 +103,81 @@ def decode_audio(path, sr, semitones=0):
     return np.frombuffer(p.stdout, dtype="<f4").reshape(-1, 2).copy()
 
 
+# ----------------------------------------------------------------------------
+# 노래 키(조) 분석
+# ----------------------------------------------------------------------------
+# 메이저/마이너 조에서 각 음(으뜸음 기준 0~11)이 쓰이는 정도 (Temperley 의 통계)
+_KEY_MAJ = np.array([.748, .060, .488, .082, .670, .460, .096, .715, .104, .366, .057, .400])
+_KEY_MIN = np.array([.712, .084, .474, .618, .049, .460, .105, .747, .404, .067, .133, .330])
+
+
+def _chroma(data, sr):
+    """12음 분포를 구간(약 20초)별로 계산. 악기 조율이 표준과 달라도 맞춰서 셈."""
+    d = max(1, sr // 11025)
+    fs = sr / d
+    n = 8192 if fs < 16000 else 16384
+    hop = n // 2
+    win = np.hanning(n).astype(np.float32)
+    f = np.fft.rfftfreq(n, 1 / fs)
+    lo, hi = np.searchsorted(f, (60.0, 2000.0))
+    kern = np.hanning(4 * d + 3)[1:-1].astype(np.float32)
+    kern /= kern.sum()
+    step = int(20 * sr)
+    pitches, weights, seg = [], [], []
+    for si, a in enumerate(range(0, len(data), step)):
+        x = data[a:a + step + n * d].mean(axis=1)
+        x = (np.convolve(x, kern, "same") if d > 1 else x)[::d]
+        for i in range(0, len(x) - n, hop):
+            fr = x[i:i + n]
+            if float(np.dot(fr, fr)) / n < 1e-6:
+                continue
+            m = np.abs(np.fft.rfft(fr * win))[lo - 1:hi + 1]
+            c = m[1:-1]
+            k = np.where((c > m[:-2]) & (c >= m[2:]) & (c > c.max() * 0.01))[0]
+            if len(k) == 0:
+                continue
+            la, lb, lc = np.log(m[k] + 1e-9), np.log(m[k + 1] + 1e-9), np.log(m[k + 2] + 1e-9)
+            den = la - 2 * lb + lc
+            sh = np.where(np.abs(den) > 1e-9, 0.5 * (la - lc) / np.where(den == 0, 1, den), 0)
+            fq = (k + lo + np.clip(sh, -.5, .5)) * fs / n
+            w = np.sqrt(c[k]) / (1 + (fq / 1000) ** 2)      # 배음이 많은 고음은 덜 반영
+            pitches.append(69 + 12 * np.log2(fq / 440))
+            weights.append(w / w.sum())
+            seg.append(np.full(len(k), si))
+            time.sleep(0)                                   # 오디오 처리에 양보
+        time.sleep(0.003)
+    if not pitches:
+        return None
+    p, w, g = map(np.concatenate, (pitches, weights, seg))
+    tune = float(np.angle(np.sum(w * np.exp(2j * np.pi * p))) / (2 * np.pi))
+    p = p - tune
+    q = np.round(p).astype(int)
+    w = w * np.maximum(0, 1 - 2 * np.abs(p - q))
+    C = np.zeros((int(g.max()) + 1, 12))
+    np.add.at(C, (g, q % 12), w)
+    return C
+
+
+def analyze_key(data, sr):
+    """노래의 키 추정. (으뜸음 0~11, 마이너 여부, 확실한 정도 0~1) 또는 None."""
+    C = _chroma(data, sr)
+    if C is None:
+        return None
+    T = np.array([np.roll(p, k) for p in (_KEY_MAJ, _KEY_MIN) for k in range(12)])
+    T = T - T.mean(axis=1, keepdims=True)
+    T /= np.linalg.norm(T, axis=1, keepdims=True)
+
+    def score(c):
+        c = c - c.mean()
+        return T @ (c / (np.linalg.norm(c) + 1e-12))
+    s = score(C.sum(axis=0))
+    best = int(np.argmax(s))
+    if s[best] < 0.35:
+        return None
+    second = float(np.max(np.delete(s, best)))
+    return best % 12, best >= 12, float(np.clip((s[best] - second) / 0.12, 0, 1))
+
+
 def has_video(path):
     p = _run([FFMPEG, "-hide_banner", "-i", str(path)])
     text = p.stderr.decode("utf-8", "replace")
